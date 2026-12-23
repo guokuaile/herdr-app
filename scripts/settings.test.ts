@@ -261,6 +261,34 @@ test("unavailable positions keep their row, explain why, and cannot be clicked",
   }
 });
 
+test("Look edits the global terminal cursor without changing layout or theme settings", async () => {
+  const original = { layouts: { example: { compact: true } }, theme: "ink" };
+  resetDisk(JSON.stringify(original));
+  const settings = () => ({
+    cursor_shape: "program", cursor_width: 2, cursor_blink: "off", font_family: "Mono", ui_font_family: "Sans",
+    ...JSON.parse(disk.raw!),
+  });
+  const Local = loadSettings(...names.map((name, i) => name === "settings" ? settings : args[i]));
+  record = true;
+  try {
+    const view = new Local();
+    await view.load();
+    view.layoutPicker = view.themePicker = () => makeElement();
+    const click = (id: string) => settled((cx) => control(view.look({}, cx), "st-cursor-" + id)!.click!({}, cx));
+    await click("shape-Bar");
+    await click("blink-On");
+    for (let i = 0; i < 3; i++) await click("width-plus");
+    expect(JSON.parse(disk.raw!)).toEqual({ ...original, cursor_shape: "bar", cursor_width: 4, cursor_blink: "on" });
+    await click("shape-Follow program");
+    await click("blink-Follow program");
+    for (let i = 0; i < 4; i++) await click("width-minus");
+    expect(JSON.parse(disk.raw!)).toEqual({ ...original, cursor_shape: "program", cursor_width: 1, cursor_blink: "program" });
+    expect(disk.toasts).toEqual([]);
+  } finally {
+    record = false;
+  }
+});
+
 test("a change writes settings.json, keeping what else it holds", async () => {
   const { view, toasts } = await change('{"font_size": 15}', (q) => { q.wsl = "Ubuntu"; });
   expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, wsl: "Ubuntu" });

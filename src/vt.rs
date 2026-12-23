@@ -135,7 +135,7 @@ pub enum Underline {
     Dashed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape {
     Block,
     Bar,
@@ -143,11 +143,12 @@ pub enum CursorShape {
     Hollow,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cursor {
     pub x: u16,
     pub y: u16,
     pub shape: CursorShape,
+    pub blinking: bool,
     pub color: Rgb,
 }
 
@@ -1912,6 +1913,7 @@ impl Vt {
             let cursor = (cur.visible && cur.viewport_has_value).then(|| Cursor {
                 x: if cur.wide_tail { cur.viewport_x.saturating_sub(1) } else { cur.viewport_x },
                 y: cur.viewport_y,
+                blinking: cur.blinking,
                 shape: match cur.visual_style {
                     GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR => CursorShape::Bar,
                     GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE => CursorShape::Underline,

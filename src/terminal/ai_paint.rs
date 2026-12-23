@@ -122,7 +122,8 @@ mod tests {
                 let grid = self.0.clone();
                 let enabled = self.1;
                 div().size_full().bg(rgb(0x5a384b)).child(canvas(|_,_,_| {}, move |bounds, _, window, cx| {
-                    paint_grid(bounds, &grid, true, enabled, None, window, cx);
+                    let frame = grid.borrow_mut().display_frame();
+                    paint_grid(bounds, &grid, true, enabled, frame, window, cx);
                 }).size_full())
             }
         }
@@ -183,6 +184,42 @@ mod tests {
             let selected = render(true,false,true);
             let original = render(false,false,false);
             assert_eq!(selected.as_raw(), original.as_raw(), "selected draft must be untouched");
+        }
+
+        // The Codex background match must never force a bar over the user's choice.
+        use crate::settings::CursorStyle;
+        for (style, width, cols, rows) in [
+            (CursorStyle::Program, 1, 10, 20),
+            (CursorStyle::Bar, 1, 1, 20),
+            (CursorStyle::Bar, 4, 4, 20),
+            (CursorStyle::Underline, 3, 10, 3),
+        ] {
+            let mut prefs = crate::settings::get().as_ref().clone();
+            prefs.cursor_shape = style;
+            prefs.cursor_width = width;
+            crate::settings::set(prefs);
+            handle.update(&mut cx, |sample, _, cx| {
+                sample.1 = true;
+                let mut grid = sample.0.borrow_mut();
+                grid.marked = None;
+                grid.vt.clear_selection();
+                write_sample(&mut grid.vt, PALETTES[0]);
+                grid.vt.write(b"\x1b[2 q");
+                cx.notify();
+            }).unwrap();
+            let image = cx.update_window(handle.into(), |_, window, cx| {
+                let _ = window.draw(cx);
+                window.render_to_image().unwrap()
+            }).unwrap();
+            let scale = image.width() / 280;
+            let background = image.get_pixel(205 * scale, 50 * scale);
+            for y in 0..20 * scale {
+                for x in 0..10 * scale {
+                    let pixel = image.get_pixel(70 * scale + x, 40 * scale + y);
+                    assert_eq!(pixel != background, x < cols * scale && y >= (20 - rows) * scale,
+                               "{style:?} {width}px at {x},{y}");
+                }
+            }
         }
     }
 }

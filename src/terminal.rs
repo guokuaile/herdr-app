@@ -148,6 +148,53 @@ struct ProgramPadding {
     background: Option<Rgb>,
 }
 
+/// Keep the program's visibility, color and logical cell even with a fixed shape.
+fn styled_cursor(mut cursor: vt::Cursor, prefs: &crate::settings::Settings) -> vt::Cursor {
+    use crate::settings::{CursorBlink, CursorStyle};
+    cursor.shape = match prefs.cursor_shape {
+        CursorStyle::Program => cursor.shape,
+        CursorStyle::Block => CursorShape::Block,
+        CursorStyle::Bar => CursorShape::Bar,
+        CursorStyle::Underline => CursorShape::Underline,
+    };
+    cursor.blinking = match prefs.cursor_blink {
+        CursorBlink::Program => cursor.blinking,
+        CursorBlink::On => true,
+        CursorBlink::Off => false,
+    };
+    cursor
+}
+
+/// Only a painted, focused cursor schedules the next half-cycle. Dropping the
+/// task cancels it when the pane disappears, the cursor moves or typing resumes.
+#[derive(Default)]
+struct CursorPulse {
+    cursor: Option<vt::Cursor>,
+    hidden: bool,
+    pending: Option<Task<()>>,
+}
+
+impl CursorPulse {
+    fn track(&mut self, cursor: Option<vt::Cursor>, view: &WeakEntity<TerminalView>, cx: &mut App) {
+        if self.cursor != cursor {
+            *self = Self { cursor, ..Self::default() };
+        }
+        if cursor.is_none() || self.pending.is_some() {
+            return;
+        }
+        let view = view.clone();
+        self.pending = Some(cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(550)).await;
+            let _ = view.update(cx, |view, cx| {
+                let mut grid = view.grid.borrow_mut();
+                grid.pulse.pending = None;
+                grid.pulse.hidden = !grid.pulse.hidden;
+                cx.notify();
+            });
+        }));
+    }
+}
+
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
     padding: Option<ProgramPadding>,
@@ -182,6 +229,7 @@ struct Grid {
     /// The cursor's cell in window coordinates, from the last paint: where the
     /// input method puts its candidate window.
     cursor_at: Option<Bounds<Pixels>>,
+    pulse: CursorPulse,
     /// The scroll thumb's grabbable lane from the last paint, in window
     /// coordinates (wider than the few px drawn).
     thumb: Option<Bounds<Pixels>>,
@@ -333,6 +381,12 @@ impl Grid {
         Some(frame)
     }
 
+    fn display_frame(&mut self) -> vt::Frame {
+        let mut frame = self.frame_for_padding().unwrap_or_else(|| self.vt.frame());
+        frame.cursor = frame.cursor.map(|cur| styled_cursor(cur, &crate::settings::get()));
+        frame
+    }
+
     fn fit(&mut self, cols: u16, rows: u16, cell: Size<Pixels>, scale: f32) {
         self.cell = cell;
         self.scale = scale;
@@ -445,6 +499,7 @@ impl TerminalView {
                 link_spans: Vec::new(),
                 marked: None,
                 cursor_at: None,
+                pulse: CursorPulse::default(),
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
@@ -825,6 +880,7 @@ impl TerminalView {
 
     /// A hidden pane cannot render its focus loss.
     pub fn blur(&mut self) {
+        self.grid.borrow_mut().pulse = CursorPulse::default();
         self.focus_seen = true;
         self.pending_focus = false;
         if self.was_focused {
@@ -854,9 +910,13 @@ impl TerminalView {
         }
     }
 
-    fn send(&self, bytes: &[u8]) -> Option<bool> {
+    fn send(&self, bytes: &[u8], cx: &mut Context<Self>) -> Option<bool> {
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
+        if !bytes.is_empty() && g.pulse.cursor.is_some() {
+            g.pulse = CursorPulse::default();
+            cx.notify();
+        }
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
@@ -877,13 +937,13 @@ impl TerminalView {
         }
     }
 
-    fn paste_paths(&self, paths: impl IntoIterator<Item = String>) {
+    fn paste_paths(&self, paths: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {
         // Inside WSL the shell is a Unix one, whatever the window runs on.
         let local_windows = cfg!(windows) && crate::wsl::active().is_none();
         match drag_paths::quote_paths(paths, &self.address, local_windows) {
             Ok(text) => {
                 let bytes = self.grid.borrow().vt.paste_bytes(&text);
-                self.send(&bytes);
+                self.send(&bytes, cx);
             }
             Err(body) => drag_paths::unavailable(body),
         }
@@ -894,7 +954,7 @@ impl TerminalView {
             Ok(same) => {
                 self.focus.focus(window, cx);
                 if same {
-                    self.paste_paths(paths.paths.clone());
+                    self.paste_paths(paths.paths.clone(), cx);
                 } else {
                     self.dropped(paths.paths.iter().map(PathBuf::from).collect(), cx);
                 }
@@ -910,7 +970,7 @@ impl TerminalView {
         if !self.address.contains('/') {
             let paths = stage_temporary_screenshot(&paths).unwrap_or(paths);
             if crate::wsl::active().is_none() {
-                return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()));
+                return self.paste_paths(paths.iter().map(|p| p.to_string_lossy().into_owned()), cx);
             }
             // Guest paths: the shell is inside the distribution, and wslpath
             // spawns a process, so convert off the UI thread.
@@ -918,8 +978,8 @@ impl TerminalView {
                 let paths = cx.background_executor().spawn(async move {
                     paths.iter().map(|p| crate::wsl::linux_path_if_active(p)).collect::<Result<Vec<_>, _>>()
                 }).await;
-                let _ = this.update(cx, |this, _| match paths {
-                    Ok(paths) => this.paste_paths(paths),
+                let _ = this.update(cx, |this, cx| match paths {
+                    Ok(paths) => this.paste_paths(paths, cx),
                     Err(e) => tracing::warn!("cannot paste dropped paths: {e}"),
                 });
             }).detach();
@@ -991,7 +1051,7 @@ impl TerminalView {
                 this.sending.retain(|(s, _)| *s != send);
                 cx.notify();
                 if !there.is_empty() {
-                    this.paste_paths(there);
+                    this.paste_paths(there, cx);
                 }
                 if let Some((title, body)) = refusal_notice(&refused) {
                     cx.emit(TerminalEvent::Notice { title, body });
@@ -1009,7 +1069,7 @@ impl TerminalView {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
             let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            self.send(&bytes);
+            self.send(&bytes, cx);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
             self.paste_image(cx);
         }
@@ -1023,7 +1083,7 @@ impl TerminalView {
         let text = if cfg!(windows) { cx.read_from_clipboard().and_then(|c| c.text()) } else { None };
         let bytes = paste_image_fallback(&mut self.grid.borrow_mut().vt, text.as_deref());
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            self.send(&bytes, cx);
         }
     }
 
@@ -1262,7 +1322,7 @@ impl TerminalView {
         }
         let bytes = key_bytes_with_alt_override(&mut self.grid.borrow_mut().vt, ev, force_alt);
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            self.send(&bytes, cx);
             return true;
         }
         false
@@ -2874,7 +2934,7 @@ fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut 
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, codex: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, codex: bool, frame: vt::Frame, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2890,7 +2950,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
     // Rows rarely fill the height exactly: split what's left above and below.
     let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
-    let frame = frame.unwrap_or_else(|| g.vt.frame());
+    let cursor_hidden = g.pulse.hidden;
     let draft = if focused && codex {
         let sb = g.vt.scrollbar();
         ai_paint::draft_rows(&frame, sb.total > sb.offset.saturating_add(sb.len))
@@ -3136,7 +3196,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
 
     paint_images(ImageLayer::AboveText, window);
 
-    if let Some(cur) = frame.cursor {
+    if let Some(cur) = frame.cursor.filter(|_| !cursor_hidden) {
         let (x, y) = (cur.x as usize, cur.y as usize);
         // The cursor stays on its logical cell, wherever that shows.
         let shown = visual_row(y);
@@ -3148,7 +3208,8 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
         let p = at(x, y);
-        match (focused, if draft.is_some() { CursorShape::Bar } else { cur.shape }) {
+        let stroke = px(crate::settings::get().cursor_width as f32).min(w).min(cell.height);
+        match (focused, cur.shape) {
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
                 if let Some(c) = row.and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
@@ -3164,9 +3225,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
                     paint_cell_text(&line, p, metrics, window, cx);
                 }
             }
-            (true, CursorShape::Bar) => window.paint_quad(fill(snap_box(Bounds::new(p, size(px(2.0), cell.height))), color)),
+            (true, CursorShape::Bar) => window.paint_quad(fill(snap_box(Bounds::new(p, size(stroke, cell.height))), color)),
             (true, CursorShape::Underline) => window.paint_quad(fill(
-                snap_box(Bounds::new(p + point(px(0.0), cell.height - px(2.0)), size(w, px(2.0)))),
+                snap_box(Bounds::new(p + point(px(0.0), cell.height - stroke), size(w, stroke))),
                 color,
             )),
             _ => window.paint_quad(outline(snap_box(Bounds::new(p, size(w, cell.height))), color, BorderStyle::Solid)),
@@ -3267,7 +3328,7 @@ impl EntityInputHandler for TerminalView {
         let result = if self.find_field_focused(window, cx) {
             Event::Find
         } else {
-            match self.send(text.as_bytes()) {
+            match self.send(text.as_bytes(), cx) {
                 Some(true) => Event::Queued,
                 Some(false) => Event::Rejected,
                 None => Event::NoChannel,
@@ -3322,6 +3383,7 @@ impl Render for TerminalView {
             self.search_keys = false;
         }
         let search_focused = self.find_field_focused(window, cx);
+        let can_blink = terminal_focused && !self.lost && self.ended.is_none();
         let codex = self.codex_foreground && terminal_focused && !self.search_open && !self.lost && self.ended.is_none();
         // The find input is part of this terminal's interaction, not a loss of
         // attention to the terminal itself. Keep core focus/cursor state, while
@@ -3396,7 +3458,7 @@ impl Render for TerminalView {
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
-                    Some(text) => { this.send(text.as_bytes()); }
+                    Some(text) => { this.send(text.as_bytes(), cx); }
                     None => cx.propagate(),
                 }
             }))
@@ -3462,7 +3524,7 @@ impl Render for TerminalView {
                     #[cfg(target_os = "linux")]
                     if let Some(text) = _cx.read_from_primary().and_then(|item| item.text()).filter(|text| !text.is_empty()) {
                         let bytes = this.grid.borrow().vt.paste_bytes(&text);
-                        this.send(&bytes);
+                        this.send(&bytes, _cx);
                     }
                     #[cfg(target_os = "windows")]
                     this.paste(_cx);
@@ -3479,7 +3541,7 @@ impl Render for TerminalView {
             }))
             .child(
                 canvas(
-                    move |bounds, window, _cx| {
+                    move |bounds, window, cx| {
                         let (cols, rows) = grid_size(bounds.size, cell);
                         let mut grid = grid.borrow_mut();
                         grid.fit(cols, rows, cell, window.scale_factor());
@@ -3500,7 +3562,11 @@ impl Render for TerminalView {
                                 content.size.height = (cell.height * f32::from(grid.vt.rows) + px(2.0 * pad_y)).min(bounds.size.height);
                             }
                         }
-                        (grid.frame_for_padding(), content, foreign)
+                        let frame = grid.display_frame();
+                        let blink = frame.cursor
+                            .filter(|c| c.blinking && can_blink && window.is_window_active() && grid.marked.is_none());
+                        grid.pulse.track(blink, &fit_view, cx);
+                        (frame, content, foreign)
                     },
                     move |bounds, (frame, content, foreign), window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
@@ -3767,6 +3833,79 @@ impl Focusable for TerminalView {
 mod tests {
     use super::{ScrollTarget, pages_to_lines, scroll_target, scroll_state_changed};
     use serde_json::{Value, json};
+
+    #[test]
+    fn cursor_overrides_are_independent_and_never_reveal_a_hidden_cursor() {
+        use super::{CursorShape, Vt, styled_cursor};
+        use crate::settings::{CursorBlink, CursorStyle, Settings};
+        let mut vt = Vt::new(30, 4);
+        let mut prefs = Settings { cursor_blink: CursorBlink::Program, ..Settings::default() };
+        for (n, shape) in [(1, CursorShape::Block), (2, CursorShape::Block), (3, CursorShape::Underline),
+                           (4, CursorShape::Underline), (5, CursorShape::Bar), (6, CursorShape::Bar)] {
+            vt.write(format!("\x1b[?25h\x1b[{n} q").as_bytes());
+            let cur = vt.frame().cursor.unwrap();
+            prefs.cursor_shape = CursorStyle::Program;
+            prefs.cursor_blink = CursorBlink::Program;
+            let followed = styled_cursor(cur, &prefs);
+            assert_eq!((followed.shape, followed.blinking), (shape, n % 2 == 1));
+            for (style, expected) in [(CursorStyle::Bar, CursorShape::Bar), (CursorStyle::Underline, CursorShape::Underline),
+                                      (CursorStyle::Block, CursorShape::Block)] {
+                prefs.cursor_shape = style;
+                for (blink, expected_blink) in [(CursorBlink::Off, false), (CursorBlink::On, true), (CursorBlink::Program, n % 2 == 1)] {
+                    prefs.cursor_blink = blink;
+                    let forced = styled_cursor(cur, &prefs);
+                    assert_eq!((forced.shape, forced.blinking), (expected, expected_blink));
+                    assert_eq!((forced.x, forced.y, forced.color), (cur.x, cur.y, cur.color));
+                }
+            }
+        }
+        vt.write(b"\x1b[?25l");
+        let frame = vt.frame();
+        assert!(frame.cursor.map(|cur| styled_cursor(cur, &prefs)).is_none());
+        assert!(frame.cursor_cell.is_some(), "keep the IME anchor");
+    }
+
+    #[gpui::test]
+    fn cursor_blink_resets_on_motion_and_stops_on_blur(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        cx.update(gpui_base::init);
+        let terminal = cx.new(|cx| TerminalView::attach(crate::hc::offline(), "t1".into(), (20, 3), cx));
+        let bar = vt::Cursor { x: 1, y: 1, shape: CursorShape::Bar, blinking: true, color: Rgb::default() };
+        let track = |cx: &mut gpui::TestAppContext, cursor| {
+            terminal.update(cx, |view, cx| view.grid.borrow_mut().pulse.track(cursor, &terminal.downgrade(), cx));
+            cx.run_until_parked();
+        };
+        let state = |cx: &gpui::TestAppContext| terminal.read_with(cx, |view, _| {
+            let grid = view.grid.borrow();
+            (grid.pulse.hidden, grid.pulse.pending.is_some())
+        });
+        let tick = |cx: &mut gpui::TestAppContext, ms| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            cx.run_until_parked();
+        };
+        track(cx, Some(bar));
+        tick(cx, 300);
+        track(cx, Some(bar));
+        tick(cx, 250);
+        assert_eq!(state(cx), (true, false), "unrelated redraws must not restart the clock");
+        terminal.update(cx, |view, cx| assert!(view.send_key_event(&press("escape", None), false, cx)));
+        assert_eq!(state(cx), (false, false), "input must reveal the cursor even without program echo");
+        track(cx, Some(bar));
+        tick(cx, 550);
+        let block = vt::Cursor { shape: CursorShape::Block, ..bar };
+        track(cx, Some(block));
+        assert_eq!(state(cx), (false, true), "a mode change can replace a cursor in place");
+        tick(cx, 550);
+        track(cx, Some(vt::Cursor { x: 2, ..block }));
+        assert_eq!(state(cx), (false, true));
+        terminal.update(cx, |view, _| view.blur());
+        tick(cx, 600);
+        assert_eq!(state(cx), (false, false));
+        track(cx, Some(bar));
+        track(cx, None);
+        tick(cx, 600);
+        assert_eq!(state(cx), (false, false));
+    }
 
     #[test]
     fn scroll_refreshes_only_when_leaving_or_reaching_end_or_alternate_screen() {
@@ -5078,7 +5217,8 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let grid = self.0.clone();
                 canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-                    paint_grid(bounds, &grid, false, false, None, window, cx);
+                    let frame = grid.borrow_mut().display_frame();
+                    paint_grid(bounds, &grid, false, false, frame, window, cx);
                 }).size_full()
             }
         }

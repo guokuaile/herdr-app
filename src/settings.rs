@@ -397,6 +397,9 @@ pub struct Person {
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     pub terminal_scroll_speed: f32,
+    pub cursor_shape: CursorStyle,
+    pub cursor_width: i32,
+    pub cursor_blink: CursorBlink,
     /// The panels' font (their sizes follow zoom).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
@@ -428,6 +431,25 @@ pub struct Person {
     pub colors: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     pub layouts: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Program,
+    Bar,
+    Block,
+    Underline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorBlink {
+    Program,
+    #[default]
+    Off,
+    On,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -497,6 +519,9 @@ impl Default for Person {
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
+            cursor_shape: CursorStyle::Program,
+            cursor_width: 2,
+            cursor_blink: CursorBlink::Off,
             ui_font: None,
             telemetry: true,
             clipboard_write: true,
@@ -532,6 +557,9 @@ pub struct Settings {
     pub terminal_cell_width: f32,
     /// Wheel and trackpad scroll multiplier, 0.1..5.
     pub terminal_scroll_speed: f32,
+    pub cursor_shape: CursorStyle,
+    pub cursor_width: i32,
+    pub cursor_blink: CursorBlink,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
@@ -591,6 +619,9 @@ impl Default for Settings {
             terminal_line_height: 1.0,
             terminal_cell_width: 1.0,
             terminal_scroll_speed: 1.0,
+            cursor_shape: CursorStyle::Program,
+            cursor_width: 2,
+            cursor_blink: CursorBlink::Off,
             ui_font_family: "Geist".into(),
             ui_font_size: 13.0,
             zoom: 1.0,
@@ -637,6 +668,9 @@ impl Settings {
             terminal_line_height: look.terminal_line_height.unwrap_or(person.terminal_line_height).clamp(0.8, 2.0),
             terminal_cell_width: look.terminal_cell_width.unwrap_or(person.terminal_cell_width).clamp(0.8, 2.0),
             terminal_scroll_speed: look.terminal_scroll_speed.unwrap_or(person.terminal_scroll_speed).clamp(0.1, 5.0),
+            cursor_shape: person.cursor_shape,
+            cursor_width: person.cursor_width.clamp(1, 4),
+            cursor_blink: person.cursor_blink,
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
             zoom: person.zoom,
@@ -1197,6 +1231,23 @@ mod tests {
         let person = Person { terminal_line_height: 5.0, terminal_scroll_speed: 0.0, ..default };
         let s = Settings::compose(&person, &crate::layout::Look::default(), true);
         assert_eq!((s.terminal_line_height, s.terminal_scroll_speed), (2.0, 0.1));
+    }
+
+    #[test]
+    fn cursor_settings_are_global_round_trip_and_clamp_the_stroke() {
+        let compose = |text: &str| {
+            let person = parse_person(text).unwrap();
+            let roundtrip = parse_person(&serde_json::to_string(&person).unwrap()).unwrap();
+            Settings::compose(&roundtrip, &crate::layout::Look::default(), true)
+        };
+        let s = compose("{}");
+        assert_eq!((s.cursor_shape, s.cursor_width, s.cursor_blink), (CursorStyle::Program, 2, CursorBlink::Off));
+        let s = compose(r#"{"cursor_shape":"underline","cursor_width":-1,"cursor_blink":"program"}"#);
+        assert_eq!((s.cursor_shape, s.cursor_width, s.cursor_blink), (CursorStyle::Underline, 1, CursorBlink::Program));
+        let s = compose(r#"{"cursor_shape":"bar","cursor_width":99,"cursor_blink":"on"}"#);
+        assert_eq!((s.cursor_shape, s.cursor_width, s.cursor_blink), (CursorStyle::Bar, 4, CursorBlink::On));
+        assert!(parse_person(r#"{"cursor_shape":"triangle"}"#).is_err());
+        assert!(parse_person(r#"{"cursor_blink":"fast"}"#).is_err());
     }
 
     #[test]

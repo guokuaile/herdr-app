@@ -669,6 +669,17 @@ export default class Settings extends View {
         this.row(t, "Dark", null, this.themePicker(t, false)),
         this.row(t, "Light", null, this.themePicker(t, true)),
       ], "For the layout you're in: each layout keeps its own light and dark theme."))
+      .child(this.group(t, "Terminal cursor", [
+        this.row(t, "Shape", null, this.segmented(t, "st-cursor-shape", [
+          ["program", "Follow program"], ["bar", "Bar"], ["block", "Block"], ["underline", "Underline"],
+        ], s.cursor_shape, (value, cx) => this.change((q) => (q.cursor_shape = value), cx))),
+        this.row(t, "Width", "For bars and underlines.", this.stepper(t, "st-cursor-width", `${s.cursor_width} px`,
+          (_e, cx) => step("cursor_width", s.cursor_width, -1, 1, 4, cx),
+          (_e, cx) => step("cursor_width", s.cursor_width, 1, 1, 4, cx))),
+        this.row(t, "Blink", null, this.segmented(t, "st-cursor-blink", [
+          ["program", "Follow program"], ["off", "Off"], ["on", "On"],
+        ], s.cursor_blink, (value, cx) => this.change((q) => (q.cursor_blink = value), cx))),
+      ], "Applies to all layouts. The theme supplies the color."))
       .child(this.group(t, "Size and fonts", typography));
   }
 

@@ -168,6 +168,10 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
+- Settings > Look > Terminal cursor saves `cursor_shape` (program, bar, block,
+  underline), `cursor_width` (1..4 px for bars and underlines) and
+  `cursor_blink` (off, on, program) in settings.json for all layouts.
+  Defaults are program, 2 and off. The theme controls the color.
 - `terminal_line_height` (default 1, 0.8..2) adjusts terminal rows;
   `terminal_cell_width` (default 1, 0.8..2) adjusts terminal columns;
   `terminal_scroll_speed` (default 1, 0.1..5) adjusts wheel and trackpad
