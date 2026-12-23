@@ -8,7 +8,8 @@
 //!
 //! A build from source never updates: only `scripts/package` (the release
 //! builds) sets `HERDR_APP_RELEASE`. `scripts/install-macos` makes a
-//! Herdr.app too, so the install's shape alone can't tell.
+//! Herdr.app too, so the install's shape alone can't tell. This fork's
+//! source-built macOS bundle only checks the stable app version, once a day.
 //!
 //! The core is checked on the same clock (`core/latest.json`): a newer core
 //! of the same generation is offered (also applied after an app update), unless
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use crate::settings::UpdateMode;
 
 const EVERY: Duration = Duration::from_secs(60 * 60);
+const NOTICE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// After a failed check or download (offline, a damaged file).
 const RETRY: Duration = Duration::from_secs(30 * 60);
 
@@ -105,13 +107,17 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
     }
 }
 
+fn notice_only() -> bool {
+    cfg!(target_os = "macos") && option_env!("HERDR_APP_RELEASE").is_none() && root().is_some()
+}
+
 fn checks_app() -> Option<PathBuf> {
-    root().filter(|_| option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
+    root().filter(|_| checks_core())
 }
 
 /// A release build checks the core; a source build only when pointed at a test release server.
 fn checks_core() -> bool {
-    option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some()
+    !notice_only() && (option_env!("HERDR_APP_RELEASE").is_some() || std::env::var_os("HERDR_RELEASES_URL").is_some())
 }
 
 #[derive(Default)]
@@ -125,6 +131,9 @@ struct State {
     manual_check: bool,
     download: Option<AppRelease>,
     offer: Option<AppRelease>,
+    // A notice has no download URL, receipt or staged build.
+    notice: Option<String>,
+    dismissed_notice: Option<String>,
     ready: Option<String>,
     applied: bool,
     downloading: bool,
@@ -155,7 +164,7 @@ pub fn disabled_by_env() -> bool {
 }
 
 pub fn automatic_updates() -> bool {
-    allows_apply(UPDATER.state.lock().unwrap().mode, disabled_by_env(), Apply::Automatic)
+    !notice_only() && allows_apply(UPDATER.state.lock().unwrap().mode, disabled_by_env(), Apply::Automatic)
 }
 
 pub fn background_updates_allowed() -> bool {
@@ -163,7 +172,7 @@ pub fn background_updates_allowed() -> bool {
 }
 
 pub fn set_mode(mode: UpdateMode) {
-    UPDATER.set_mode(mode);
+    UPDATER.set_mode(if notice_only() && mode == UpdateMode::Auto { UpdateMode::Notify } else { mode });
 }
 
 pub fn ready() -> Option<String> {
@@ -174,13 +183,36 @@ pub fn available_for_notification() -> Option<String> {
     UPDATER.state.lock().unwrap().available_for_notification().map(str::to_owned)
 }
 
+fn dismissal_path() -> PathBuf {
+    crate::mods::app_dir().join(".dismissed-app-version")
+}
+
+pub fn dismiss_notice(version: &str) -> std::io::Result<()> {
+    UPDATER.state.lock().unwrap().dismiss_notice(version, &dismissal_path())
+}
+
 impl State {
+    fn dismiss_notice(&mut self, version: &str, path: &Path) -> std::io::Result<()> {
+        if self.notice.as_deref() != Some(version) { return Ok(()) }
+        crate::persist::write_atomic(path, version)?;
+        self.dismissed_notice = Some(version.to_owned());
+        Ok(())
+    }
+
+    fn available_in_view(&self, settings: bool) -> Option<&str> {
+        // Other mods use availability to light up badges. Keep manual review in Settings.
+        if self.notice.is_some() && !settings { self.available_for_notification() } else { self.available() }
+    }
+
     fn available(&self) -> Option<&str> {
-        self.offer.as_ref().map(|offer| offer.version.as_str())
+        self.notice.as_deref().or_else(|| self.offer.as_ref().map(|offer| offer.version.as_str()))
             .filter(|version| self.ready.as_deref().is_none_or(|ready| newer(version, ready)))
     }
 
     fn available_for_notification(&self) -> Option<&str> {
+        if self.notice.is_some() && (self.mode == UpdateMode::Off || self.notice == self.dismissed_notice) {
+            return None;
+        }
         self.available().filter(|_| !(self.mode == UpdateMode::Auto && self.downloading))
     }
 }
@@ -217,6 +249,9 @@ impl Updater {
         if !state.checks {
             return Err("this build does not check for updates");
         }
+        if state.notice.is_some() {
+            return Err("this local build only checks for releases");
+        }
         if state.available().is_none() {
             return Err("no update is available to download");
         }
@@ -252,6 +287,17 @@ impl Updater {
     fn check(&self, app: Option<&Path>, check_core_release: bool, releases: &str, manual: bool) -> Duration {
         let allowed = || manual || self.state.lock().unwrap().mode != UpdateMode::Off;
         let mut succeeded = true;
+        // Only a packaged local build starts this worker with both installers disabled.
+        let notice = app.is_none() && !check_core_release;
+        if notice && allowed() {
+            match latest_app(releases, true) {
+                Ok(release) => self.state.lock().unwrap().notice = release.map(|r| r.version),
+                Err(error) => {
+                    tracing::warn!("release notice: {error}");
+                    succeeded = false;
+                }
+            }
+        }
         if let Some(root) = app && allowed()
             && let Err(error) = self.check_app(root, releases)
         {
@@ -270,11 +316,11 @@ impl Updater {
             state.check_failed = !succeeded;
         }
         state.checking = false;
-        if succeeded { EVERY } else { RETRY }
+        if !succeeded { RETRY } else if notice { NOTICE_EVERY } else { EVERY }
     }
 
     fn check_app(&self, root: &Path, releases: &str) -> Result<(), String> {
-        let release = latest_app(releases)?;
+        let release = latest_app(releases, false)?;
         let verify = {
             let state = self.state.lock().unwrap();
             if state.applied {
@@ -357,13 +403,13 @@ impl Updater {
 }
 
 /// For the settings screen: both programs, what's waiting, when we last looked.
-pub fn status() -> serde_json::Value {
+pub fn status(settings: bool) -> serde_json::Value {
     let (app, mode, ready, checked, failed, checks, checking) = {
         let state = UPDATER.state.lock().unwrap();
         let app = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ready": state.ready,
-            "available": state.available(),
+            "available": state.available_in_view(settings),
             "downloading": state.downloading,
             "error": state.error,
             "updates": checks_app().is_some() && !disabled_by_env(),
@@ -398,7 +444,7 @@ pub fn start() {
     }
     let app = checks_app();
     let core = checks_core();
-    if app.is_none() && !core {
+    if app.is_none() && !core && !notice_only() {
         tracing::info!("a build from source: no updates");
         return;
     }
@@ -406,6 +452,13 @@ pub fn start() {
         let mut state = UPDATER.state.lock().unwrap();
         state.checks = true;
         state.refresh = false;
+        if notice_only() {
+            match std::fs::read_to_string(dismissal_path()) {
+                Ok(version) => state.dismissed_notice = Some(version),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("cannot read dismissed release: {e}"),
+            }
+        }
         state.ready = app.as_deref().and_then(verified_stage);
     }
     std::thread::spawn(move || {
@@ -501,11 +554,17 @@ struct AppRelease {
     sha: String,
 }
 
-fn latest_app(releases: &str) -> Result<Option<AppRelease>, String> {
+fn latest_app(releases: &str, stable_only: bool) -> Result<Option<AppRelease>, String> {
     let path = "app/latest.json";
     let text = curl_text(&format!("{releases}/{path}"))?;
     let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
+    // Reject malformed metadata before comparison. Only numeric versions enter a review.
+    if stable_only && (version.split('.').count() != 3
+        || !version.split('.').all(|n| n.parse::<u64>().is_ok_and(|i| i.to_string() == n)))
+    {
+        return Err(format!("{path}: expected a stable release version"));
+    }
     if !newer(version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
@@ -942,6 +1001,79 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn local_release_notices_never_queue_downloads() {
+        let work = std::env::temp_dir().join(format!("herdr-notice-{}", std::process::id()));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(work.join("app")).unwrap();
+        let releases = format!("file://{}", work.display());
+        let publish = |version: &str| {
+            let manifest = serde_json::json!({
+                "version": version,
+                "targets": { (target()): { "url": "file:///not-a-release", "sha256": "unused" } },
+            });
+            std::fs::write(work.join("app/latest.json"), manifest.to_string()).unwrap();
+        };
+        let updater = Updater::default();
+        updater.state.lock().unwrap().checks = true;
+        publish("99.0.0");
+        assert_eq!(updater.check(None, false, &releases, false), NOTICE_EVERY);
+        assert!(updater.download().is_err());
+        {
+            let mut s = updater.state.lock().unwrap();
+            assert_eq!(s.available_for_notification(), Some("99.0.0"));
+            assert!(s.offer.is_none() && s.download.is_none() && !s.downloading && s.ready.is_none());
+            s.dismissed_notice = s.notice.clone();
+            assert_eq!(s.available_for_notification(), None);
+            assert_eq!(s.available(), Some("99.0.0"));
+        }
+        updater.set_mode(UpdateMode::Off);
+        publish("99.1.0");
+        updater.check(None, false, &releases, false);
+        assert_eq!(updater.state.lock().unwrap().available(), Some("99.0.0"));
+        updater.check_now().unwrap();
+        assert!(matches!(updater.next_action(Instant::now()), Action::Check { manual: true }));
+        updater.check(None, false, &releases, true);
+        assert_eq!(updater.state.lock().unwrap().available(), Some("99.1.0"));
+        assert_eq!(updater.state.lock().unwrap().available_for_notification(), None);
+        updater.set_mode(UpdateMode::Notify);
+        assert_eq!(updater.state.lock().unwrap().available_for_notification(), Some("99.1.0"));
+        publish(env!("CARGO_PKG_VERSION"));
+        updater.check(None, false, &releases, false);
+        assert_eq!(updater.state.lock().unwrap().available(), None);
+        for bad in ["banana", "99.0.0-rc.1", "99.1", "99.0.0; echo bad"] {
+            publish(bad);
+            assert_eq!(updater.check(None, false, &releases, false), RETRY);
+            assert!(updater.state.lock().unwrap().check_failed);
+            assert_eq!(updater.state.lock().unwrap().available(), None);
+        }
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_failed_dismissal_keeps_the_notice_actionable() {
+        let mut s = State { notice: Some("0.1.22".into()), ..State::default() };
+        let missing = std::env::temp_dir().join(format!("herdr-missing-{}", std::process::id())).join("file");
+        assert!(s.dismiss_notice("0.1.22", &missing).is_err());
+        assert_eq!(s.available_for_notification(), Some("0.1.22"));
+    }
+
+    #[test]
+    fn dismissed_versions_stay_in_settings_but_do_not_light_up_the_sidebar() {
+        let work = std::env::temp_dir().join(format!("herdr-dismissal-{}", std::process::id()));
+        std::fs::create_dir(&work).unwrap();
+        let path = work.join(".dismissed-app-version");
+        let mut s = State { notice: Some("0.1.22".into()), ..State::default() };
+        s.dismiss_notice("0.1.22", &path).unwrap();
+        let mut reopened = State { notice: s.notice, dismissed_notice: std::fs::read_to_string(&path).ok(), ..State::default() };
+        std::fs::remove_dir_all(work).unwrap();
+        assert_eq!(reopened.available_in_view(false), None);
+        assert_eq!(reopened.available_in_view(true), Some("0.1.22"));
+        reopened.notice = Some("0.1.23".into());
+        assert_eq!(reopened.available_in_view(false), Some("0.1.23"));
+    }
+
+    #[test]
     fn commands_report_unavailable_checks_and_downloads() {
         let updater = Updater::default();
         assert_eq!(updater.check_now(), Err("this build does not check for updates"));
@@ -1188,11 +1320,11 @@ mod tests {
         });
         let mut checked = checked_at(true, 100);
         assert_eq!(checked, Some(100));
-        let failed = latest_app(&url);
+        let failed = latest_app(&url, false);
         assert!(failed.is_err(), "a dropped connection must fail: {failed:?}");
         checked = checked_at(failed.is_ok(), 200);
         assert_eq!(checked, None);
-        let recovered = latest_app(&url);
+        let recovered = latest_app(&url, false);
         assert!(matches!(recovered, Ok(None)));
         checked = checked_at(recovered.is_ok(), 300);
         assert_eq!(checked, Some(300));

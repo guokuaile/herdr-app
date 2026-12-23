@@ -936,6 +936,18 @@ fn read(reads: &RefCell<LiveReads>, key: &'static str, f: impl FnOnce(&Snapshot)
     })
 }
 
+/// The selected pane may still have a find field or an overlay holding the keys.
+pub(crate) fn orbit_keyboard_focus(window: &gpui::Window, cx: &App) -> bool {
+    SNAPSHOT.with_borrow(|s| {
+        let Some(id) = s.focused.get("pane").and_then(Value::as_str) else { return false };
+        PANE_VIEWS.with_borrow(|views| {
+            let Some(view) = views.get(id).and_then(|v| v.upgrade()) else { return false };
+            let view = view.read(cx);
+            s.focused["shown"].is_null() && s.focused["terminal"] == view.address && view.focus_handle().is_focused(window)
+        })
+    })
+}
+
 fn terminal_rows(args: &herdr_shell::HostArguments) -> herdr_shell::HostResult {
     let terminal = args.string(0)?;
     let from = u64::try_from(args.integer(1)?).map_err(|_| HostError::new("from must be nonnegative"))?;
@@ -1347,7 +1359,7 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
 }
 
 fn settings_frame_declarations() -> String {
-    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;")
+    format!("{DECLARATIONS}\nexport function unavailableLayoutOptions(): unknown;\nexport function inputTrace(action: string): unknown;")
 }
 
 fn module(inst: Instance, copy: u64) -> HostModule {
@@ -1398,7 +1410,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
         .function("appHome", |_| Ok(app_dir().to_string_lossy().into_owned().into()))
         .function("fonts", |_| Ok(to_host(&json!(*FONTS.lock().unwrap()))))
-        .function("updates", |_| Ok(to_host(&crate::update::status())))
+        .function("updates", move |_| Ok(to_host(&crate::update::status(settings_frame))))
         .function("presentUpdateNotes", |a| {
             crate::update_notes::presented(&strings(a.get(0)));
             Ok(HostValue::Null)
@@ -1544,7 +1556,18 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("terminals", reader(reads.clone(), "terminals", |s| &s.terminals))
         .function("terminalRows", terminal_rows)
-        .function("focused", reader(reads.clone(), "focused", |s| &s.focused))
+        .function("focused", {
+            let reads = reads.clone();
+            let orbit = inst.name == "orbit-agents";
+            move |_| {
+                let mut value = read(&reads, "focused", |s| &s.focused);
+                if orbit && let HostValue::Object(fields) = &mut value {
+                    let keyboard = herdr_shell::with_current(|w, cx| w.is_window_active() && orbit_keyboard_focus(w, cx));
+                    fields.push(("keyboard".into(), HostValue::Bool(keyboard.unwrap_or(false))));
+                }
+                Ok(value)
+            }
+        })
         .function("layout", reader(reads.clone(), "layout", |s| &s.layout))
         .function("layoutOptions", reader(reads.clone(), "layoutOptions", |s| &s.layout_options))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
@@ -1626,6 +1649,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         });
     if settings_frame {
         module
+            .function("inputTrace", |a| Ok(to_host(&crate::ime_trace::settings(a.string(0)?))))
             .function("unavailableLayoutOptions", reader(reads, "unavailableLayoutOptions", |s| &s.unavailable_layout_options))
             .declarations(settings_frame_declarations())
     } else {

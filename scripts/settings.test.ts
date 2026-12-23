@@ -134,7 +134,95 @@ const values: Record<string, any> = {
 };
 const names = [...source.matchAll(/^import \{([^}]*)\}/gm)].flatMap(m => m[1].split(",").map(n => n.trim()));
 const args = names.map(name => values[name] ?? (() => undefined));
-const Settings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"))(...args);
+const loadSettings = new Function(...names, source.replace(/^import .*;\n/gm, "").replace("export default class Settings", "return class Settings"));
+const Settings = loadSettings(...args);
+
+test("input diagnostics stay local, require a click, and retain events on copy failure", () => {
+  let enabled = false;
+  let clipboard = "";
+  const events = [{ at: 1234, pane: 2, event: "queue rejected", focused: true }];
+  const mocks: Record<string, any> = {
+    window: () => ({ platform: "macos" }),
+    telemetry: () => ({ setting: false }),
+    inputTrace(action: string) {
+      if (action === "start") enabled = true;
+      if (action === "stop") { enabled = false; events.length = 0; }
+      return { enabled, events: enabled ? events : [] };
+    },
+  };
+  const Local = loadSettings(...names.map((name, i) => mocks[name] ?? args[i]));
+  const cx = { notify() {}, write_to_clipboard(value: string) { clipboard = value; }, read_from_clipboard() { return clipboard; } };
+  record = true;
+  try {
+    const view = new Local();
+    const render = () => view.privacy({});
+    expect(control(render(), "st-ime-copy")).toBeUndefined();
+    control(render(), "st-ime-toggle")!.click!({}, cx);
+    expect(enabled).toBe(true);
+    const tree = render();
+    expect(clipboard).toBe("");
+    expect([...renderedItems(tree)].some(x => typeof x === "string" && x.includes("queue rejected"))).toBe(true);
+    control(tree, "st-ime-copy")!.click!({}, { ...cx, write_to_clipboard() {} });
+    expect([...renderedItems(render())]).toContain("Copy unconfirmed. View the events below.");
+    expect(events.length).toBe(1);
+    for (let pane = 3; pane <= 257; pane++) events.push({ at: 4567, pane, event: "queued", focused: true });
+    control(render(), "st-ime-copy")!.click!({}, { ...cx, write_to_clipboard() { throw Error("denied"); } });
+    const items = [...renderedItems(render())];
+    expect(items).toContain("Clipboard unavailable. View the events below.");
+    expect(items.filter(x => typeof x === "string" && x.includes("Pane "))).toHaveLength(256);
+    expect(items.some(x => typeof x === "string" && x.includes("queue rejected"))).toBe(true);
+    control(render(), "st-ime-copy")!.click!({}, cx);
+    expect(JSON.parse(clipboard)).toEqual(events);
+    control(render(), "st-ime-toggle")!.click!({}, cx);
+    expect(events.length).toBe(0);
+    expect(control(render(), "st-ime-copy")).toBeUndefined();
+  } finally {
+    record = false;
+  }
+});
+
+test("local release checks cannot install or start an AI until the user chooses a reviewer", () => {
+  const calls: any[] = [];
+  const app = { version: "0.1.21", available: "", updates: false };
+  const u = { app, core: {}, mode: "notify", checks: true, off_because: "" };
+  const mocks: Record<string, any> = {
+    window: () => ({ platform: "macos" }),
+    updates: () => u,
+    run: (...args: any[]) => calls.push(args),
+  };
+  const LocalSettings = loadSettings(...names.map((name, i) => mocks[name] ?? args[i]));
+  record = true;
+  try {
+    const view = new LocalSettings();
+    expect(control(view.updates({}), "st-review-codex")).toBeUndefined();
+    app.available = "0.1.22";
+    const tree = view.updates({});
+    for (const id of ["st-app-download", "st-app-update", "st-updates-Automatic"]) expect(control(tree, id)).toBeUndefined();
+    for (const id of ["st-check-updates", "st-updates-Notify only", "st-updates-Off"]) expect(control(tree, id)?.click).toBeFunction();
+    expect(calls).toHaveLength(0);
+    for (const tool of ["codex", "claude"]) {
+      control(tree, "st-review-" + tool)!.click!({}, {});
+      expect(calls).toHaveLength(1);
+      const [command, args] = calls.pop();
+      expect(command).toBe("space.new");
+      expect(args.machine).toBe("");
+      expect(args.folder).toBe("/var/empty");
+      expect(args.argv[0]).toBe(tool);
+      expect(args.argv).toContain(tool === "codex" ? "read-only" : "plan");
+      expect(args.task).toContain(app.version);
+      expect(args.task).toContain(app.available);
+      expect(args.task).toContain("#1134");
+    }
+    app.available = "99.0.0; echo bad";
+    view.reviewRelease(app, "claude");
+    expect(calls).toHaveLength(0);
+    u.off_because = "HERDR_APP_NO_UPDATE";
+    expect(control(view.updates({}), "st-check-updates")).toBeUndefined();
+    expect(control(view.updates({}), "st-review-claude")).toBeUndefined();
+  } finally {
+    record = false;
+  }
+});
 
 function settled(invoke: (cx: unknown) => void) {
   return new Promise<void>((done) => {

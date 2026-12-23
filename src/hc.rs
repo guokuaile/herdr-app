@@ -497,8 +497,8 @@ impl Core {
         let _ = self.lost.recv().await;
     }
 
-    pub fn send(&self, channel: u32, kind: u8, payload: &[u8]) {
-        let _ = self.writer.send(encode(channel, kind, payload));
+    pub fn send(&self, channel: u32, kind: u8, payload: &[u8]) -> bool {
+        self.writer.send(encode(channel, kind, payload)).is_ok()
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -597,10 +597,9 @@ impl Core {
         Ok(Attached { channel, stream: rx, terminal: result["terminal"].clone(), size_control: params["size_control"] == true && result["size_control"] == true })
     }
 
-    pub fn input(&self, channel: u32, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.send(channel, DATA, bytes);
-        }
+    /// Acceptance by the local writer queue only. The PTY does not acknowledge this.
+    pub fn input(&self, channel: u32, bytes: &[u8]) -> bool {
+        !bytes.is_empty() && self.send(channel, DATA, bytes)
     }
 
     /// Terminal-engine replies are not typing. Older paths require legacy DATA.
@@ -659,19 +658,25 @@ impl Drop for Core {
 /// fails at once, and it never reports the loss (so nothing reconnects).
 #[cfg(test)]
 pub fn offline() -> Arc<Core> {
-    let (writer, frames) = mpsc::channel();
+    let (core, frames) = offline_with_frames();
     std::mem::forget(frames);
+    core
+}
+
+#[cfg(test)]
+pub fn offline_with_frames() -> (Arc<Core>, mpsc::Receiver<Vec<u8>>) {
+    let (writer, frames) = mpsc::channel();
     let (lost_tx, lost) = async_channel::bounded(1);
     std::mem::forget(lost_tx);
     let child = std::process::Command::new(std::env::current_exe().unwrap()).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-    Arc::new(Core {
+    (Arc::new(Core {
         hello: Value::Null,
         writer,
         routes: Arc::new(Mutex::new(Routes { closed: true, ..Default::default() })),
         next_id: AtomicU64::new(1),
         child: Mutex::new(child),
         lost,
-    })
+    }), frames)
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 //! A pane showing one core terminal: bytes in from the core, frames drawn
 //! with GPUI, keys and mouse encoded by libghostty-vt and sent back.
 
+mod ai_paint;
 mod drag_paths;
 
 use crate::hc::{Core, Stream};
@@ -217,6 +218,10 @@ pub struct TerminalView {
     link_click_resolver: Option<Task<()>>,
     /// Right-clicks go to the program when it takes the mouse (Shift: the menu).
     pub right_click_to_program: bool,
+    codex_foreground: bool,
+    /// macOS can deliver insertText after unmarkText and a pane switch.
+    /// Only a commit, a new key or a new preedit consumes this association.
+    pending_ime_commit: bool,
     /// Files on their way to this terminal's machine for over a second: what
     /// the pane says meanwhile, by send.
     sending: Vec<(u64, &'static str)>,
@@ -416,6 +421,8 @@ impl TerminalView {
             link_resolver: None,
             link_click_resolver: None,
             right_click_to_program: false,
+            codex_foreground: false,
+            pending_ime_commit: false,
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
@@ -839,15 +846,24 @@ impl TerminalView {
         self.shown_in.get() == FRAME.load(Ordering::Relaxed)
     }
 
-    fn send(&self, bytes: &[u8]) {
+    pub fn update_foreground(&mut self, record: Option<&Value>, cx: &mut Context<Self>) {
+        let codex = cfg!(target_os = "macos") && ai_paint::local_codex(&self.address, record);
+        if self.codex_foreground != codex {
+            self.codex_foreground = codex;
+            cx.notify();
+        }
+    }
+
+    fn send(&self, bytes: &[u8]) -> Option<bool> {
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
             g.vt.scroll_to_bottom();
-            g.core.input(ch, bytes);
+            return Some(g.core.input(ch, bytes));
         }
+        None
     }
 
     fn send_pointer_input(&self, g: &Grid, bytes: &[u8], interactive: bool) {
@@ -1222,6 +1238,7 @@ impl TerminalView {
     }
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_ime_commit = false;
         if self.find_field_focused(window, cx) && ev.keystroke.key == "escape" {
             self.close_search(window, cx);
             cx.stop_propagation();
@@ -2857,7 +2874,7 @@ fn paint_size_hatch(pane: Bounds<Pixels>, content: Bounds<Pixels>, window: &mut 
     }
 }
 
-fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
+fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, codex: bool, frame: Option<vt::Frame>, window: &mut Window, cx: &mut App) {
     #[derive(PartialEq)]
     enum ImageLayer {
         BelowBackground,
@@ -2874,6 +2891,12 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     let spare = (f32::from(bounds.size.height) - 2.0 * pad_y - f32::from(cell.height) * g.vt.rows as f32).max(0.0);
     let scale = window.scale_factor();
     let frame = frame.unwrap_or_else(|| g.vt.frame());
+    let draft = if focused && codex {
+        let sb = g.vt.scrollbar();
+        ai_paint::draft_rows(&frame, sb.total > sb.offset.saturating_add(sb.len))
+    } else {
+        None
+    };
     let padding = g.padding.as_ref().filter(|_| frame.alt_screen).map(|padding| padding.choice.flatten());
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let origin = bounds.origin + point(px(pad_x), px(pad_y + (spare / 2.0).floor()));
@@ -2989,6 +3012,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
     for (y, (_, ops, _)) in painted.iter().enumerate() {
         for op in ops {
             if let RowOp::Bg { from, to, color, selected } = op {
+                // Leave cached operations intact so a focus or program change is reversible.
+                if !selected && draft.as_ref().is_some_and(|rows| rows.contains(&y)) {
+                    continue;
+                }
                 let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
                 let quad = fill(snap_box(b), *color);
                 if *selected {
@@ -3121,7 +3148,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, f
         let w = cell.width * if wide { 2.0 } else { 1.0 };
         let color = hsla(cur.color);
         let p = at(x, y);
-        match (focused, cur.shape) {
+        match (focused, if draft.is_some() { CursorShape::Bar } else { cur.shape }) {
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
                 if let Some(c) = row.and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
@@ -3213,18 +3240,41 @@ impl EntityInputHandler for TerminalView {
         self.grid.borrow().marked.as_ref().filter(|m| !m.is_empty()).map(|m| 0..m.encode_utf16().count())
     }
 
-    fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
-        self.grid.borrow_mut().marked = None;
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid.borrow_mut().marked.take().is_some() {
+            self.pending_ime_commit = true;
+            crate::ime_trace::record(cx.entity_id().as_u64(), self.focus.is_focused(window), crate::ime_trace::Event::Ended);
+        }
         cx.notify();
     }
 
     fn replace_text_in_range(&mut self, _range: Option<std::ops::Range<usize>>, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.grid.borrow_mut().marked = None;
+        use crate::ime_trace::{Event, record};
+        let marked = self.grid.borrow_mut().marked.take().is_some();
+        let pane = cx.entity_id().as_u64();
+        let focused = self.focus.is_focused(window);
+        if marked {
+            record(pane, focused, Event::Ended);
+        }
+        let unmarked = std::mem::take(&mut self.pending_ime_commit);
+        let trace = !text.is_empty() && (marked || unmarked);
+        if trace {
+            record(pane, focused, Event::Commit);
+        }
         // While the find field holds the keys, the input-method path must not
         // be a way around that (see `key_down`); with the terminal focused,
         // input methods type into the program as usual.
-        if !self.find_field_focused(window, cx) {
-            self.send(text.as_bytes());
+        let result = if self.find_field_focused(window, cx) {
+            Event::Find
+        } else {
+            match self.send(text.as_bytes()) {
+                Some(true) => Event::Queued,
+                Some(false) => Event::Rejected,
+                None => Event::NoChannel,
+            }
+        };
+        if trace {
+            record(pane, focused, result);
         }
         cx.notify();
     }
@@ -3239,8 +3289,14 @@ impl EntityInputHandler for TerminalView {
     ) {
         // Composition previews stay out of the terminal too while the find
         // field holds the keys; with the terminal focused they show as usual.
+        self.pending_ime_commit = false;
         if self.find_field_focused(window, cx) {
             return;
+        }
+        let composing = !text.is_empty();
+        if self.grid.borrow().marked.is_some() != composing {
+            use crate::ime_trace::{Event, record};
+            record(cx.entity_id().as_u64(), self.focus.is_focused(window), if composing { Event::Started } else { Event::Ended });
         }
         self.grid.borrow_mut().marked = (!text.is_empty()).then(|| text.to_owned());
         cx.notify();
@@ -3266,6 +3322,7 @@ impl Render for TerminalView {
             self.search_keys = false;
         }
         let search_focused = self.find_field_focused(window, cx);
+        let codex = self.codex_foreground && terminal_focused && !self.search_open && !self.lost && self.ended.is_none();
         // The find input is part of this terminal's interaction, not a loss of
         // attention to the terminal itself. Keep core focus/cursor state, while
         // only installing the terminal's IME handler when its own focus handle
@@ -3339,7 +3396,7 @@ impl Render for TerminalView {
                 // `send:<text>` bindings from keys.json type into this terminal.
                 match a.id().strip_prefix("send:") {
                     Some(_) if this.find_field_focused(window, cx) => cx.stop_propagation(),
-                    Some(text) => this.send(text.as_bytes()),
+                    Some(text) => { this.send(text.as_bytes()); }
                     None => cx.propagate(),
                 }
             }))
@@ -3447,7 +3504,7 @@ impl Render for TerminalView {
                     },
                     move |bounds, (frame, content, foreign), window, cx| {
                         window.with_content_mask(Some(ContentMask { bounds: content }), |window| {
-                            paint_grid(content, &grid_paint, focused, frame, window, cx);
+                            paint_grid(content, &grid_paint, focused, codex, frame, window, cx);
                         });
                         if foreign {
                             paint_size_hatch(bounds, content, window);
@@ -4536,6 +4593,64 @@ mod tests {
         assert_eq!(selected_row(cx), vec![2]);
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn ime_trace_observes_the_real_input_route_without_replaying(cx: &mut gpui::TestAppContext) {
+        use super::*;
+        use crate::ime_trace::settings;
+        cx.update(gpui_base::init);
+        let (core, frames) = crate::hc::offline_with_frames();
+        let (terminal, cx) = cx.add_window_view(|_, cx| TerminalView::attach(core, "tprivate".into(), (40, 20), cx));
+        cx.run_until_parked();
+        let word = "\u{4f60}\u{597d}/private/input";
+        terminal.update_in(cx, |t, window, cx| {
+            t.focus.focus(window, cx);
+            settings("start");
+            t.replace_text_in_range(None, "a", window, cx);
+            t.replace_text_in_range(None, "é", window, cx);
+            assert_eq!(settings("read")["events"], serde_json::json!([]));
+            t.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            t.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+            t.replace_text_in_range(None, word, window, cx);
+            t.grid.borrow_mut().channel = Some(7);
+            t.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            t.open_search(window, cx);
+            t.replace_text_in_range(None, word, window, cx);
+            assert_eq!(frames.try_iter().filter(|v| v[4] == crate::hc::DATA).count(), 0);
+            t.focus.focus(window, cx);
+            t.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            t.unmark_text(window, cx);
+            t.replace_text_in_range(None, word, window, cx);
+            let sent = frames.try_iter().filter(|v| v[4] == crate::hc::DATA).collect::<Vec<_>>();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].ends_with(word.as_bytes()));
+            drop(frames);
+            t.replace_and_mark_text_in_range(None, "a", None, window, cx);
+            t.unmark_text(window, cx);
+            let other = cx.focus_handle();
+            other.focus(window, cx);
+            t.blur();
+            t.replace_text_in_range(None, "text", window, cx);
+            t.replace_text_in_range(None, "é", window, cx);
+            let data = settings("read");
+            settings("stop");
+            let rows = data["events"].as_array().unwrap();
+            assert_eq!(rows.iter().map(|v| v["event"].as_str().unwrap()).collect::<Vec<_>>(), [
+                "preedit started", "preedit ended", "commit received", "no channel",
+                "preedit started", "preedit ended", "commit received", "find field focused",
+                "preedit started", "preedit ended", "commit received", "queued",
+                "preedit started", "preedit ended", "commit received", "queue rejected",
+            ]);
+            assert!(rows.iter().all(|e| e["pane"] == cx.entity_id().as_u64() && e.as_object().unwrap().len() == 4));
+            assert_eq!(rows[7]["focused"], false);
+            assert_eq!(rows[11]["focused"], true);
+            assert_eq!(rows[15]["focused"], false);
+            for secret in [word, "nihao", "tprivate", "/private/input"] {
+                assert!(!data.to_string().contains(secret));
+            }
+        });
+    }
+
     #[gpui::test]
     fn input_methods_follow_keyboard_focus_while_the_find_bar_is_open(cx: &mut gpui::TestAppContext) {
         use gpui::*;
@@ -4963,7 +5078,7 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 let grid = self.0.clone();
                 canvas(|_, _, _| {}, move |bounds, _, window, cx| {
-                    paint_grid(bounds, &grid, false, None, window, cx);
+                    paint_grid(bounds, &grid, false, false, None, window, cx);
                 }).size_full()
             }
         }

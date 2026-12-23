@@ -60,6 +60,10 @@ gpui_linux = { package = "gpui-pre-linux", version = "=0.3.14", features = ["ren
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# Reuse the vendored text system in offscreen tests without starting NSApplication.
+gpui_apple = { package = "gpui-pre-apple", path = "vendor/gpui-pre-apple" }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_macos = { package = "gpui-pre-macos", version = "=0.3.14", features = ["render-to-image"] }
 objc2 = "0.6"

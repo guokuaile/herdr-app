@@ -191,6 +191,9 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
 fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostModule {
     let settings_frame = values.contains_key("unavailableLayoutOptions");
     let mut module = HostModule::new("herdr");
+    if settings_frame {
+        module = module.function("inputTrace", |_| Ok(to_host(&json!({"enabled":false,"events":[]}))));
+    }
     for (name, value) in values {
         module = module.function(name, move |_| Ok(to_host(&value)));
     }
@@ -1385,6 +1388,45 @@ fn option_key_settings_are_only_shown_on_macos(cx: &mut TestAppContext) {
             assert_eq!(tree.contains(&format!("st-option-{value}")), platform == "macos", "{platform}: {tree}");
         }
         assert_eq!(tree.contains("st-s-keyboard"), platform == "macos", "{platform}: {tree}");
+    }
+}
+
+#[gpui::test]
+fn macos_local_settings_offer_review_without_installation(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for available in [false, true] {
+        let mut p = props();
+        p["section"] = json!("updates");
+        let mut u = updates("source", "current");
+        u["checks"] = json!(true);
+        u["mode"] = json!("notify");
+        u["app"]["available"] = json!(available.then_some("0.1.22"));
+        let mut values = fixture(true, p, u);
+        values.insert("window".into(), json!({"platform":"macos"}));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+        assert!(tree.contains("st-check-updates") && tree.contains("daily"), "{tree}");
+        for id in ["st-review-codex", "st-review-claude"] {
+            assert_eq!(tree.contains(id), available, "{tree}");
+        }
+        for id in ["st-app-download", "st-app-update", "st-updates-Automatic", "st-core-update"] {
+            assert!(!tree.contains(id), "{tree}");
+        }
+    }
+}
+
+#[gpui::test]
+fn ime_trace_toggle_is_only_in_mac_privacy(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for platform in ["macos", "linux", "windows"] {
+        let mut p = props();
+        p["section"] = json!("privacy");
+        let mut values = fixture(true, p, updates("current", "current"));
+        values.insert("window".into(), json!({"platform":platform}));
+        let tree = describe_with_values(cx, &staged, "frame/settings", values, None).unwrap();
+        assert_eq!(tree.contains("st-ime-toggle"), platform == "macos", "{tree}");
+        assert!(!tree.contains("st-ime-copy"), "{tree}");
     }
 }
 

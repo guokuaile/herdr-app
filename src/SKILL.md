@@ -20,9 +20,17 @@ prints the built-in command list even without an open window. Do not launch bare
 signal or restart the person's app or core. A window closing does not kill
 its terminals.
 
+On the personal Mac build, Settings → Privacy → Input diagnostics is opt-in.
+It keeps up to 256 local events until disabled or quit. A queued commit
+does not confirm delivery to the PTY. Never resend a commit from this trace.
+Recognized single-line local Codex drafts use the terminal background at
+paint time. Keep their output unfiltered. This does not change shell colors.
+
 `app.check_updates` checks for newer releases on demand, even when automatic
 checks are off. When Settings → Updates finds a version available, use
-`app.download_update` to stage it and `app.update` to restart into it.
+`app.download_update` to stage it and `app.update` to restart into it only
+if `updates().app.updates` is true. The fork's local macOS build only notifies.
+Let the user start a review from Settings → Updates and decide on installation.
 Package-managed cores are checked but updated through their package manager.
 Dismiss a core update error with its × or `overlay.close {id:"core-update-error"}`;
 it stays dismissed until the error changes or the update recovers.

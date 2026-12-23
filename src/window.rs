@@ -2507,7 +2507,8 @@ impl AppWindow {
         let cwd = self.cwds.get(addr).map(std::path::PathBuf::from);
         let record = self.live.get(addr);
         let to_program = record.and_then(|r| r.pointer("/labels/herdr.right-click")).and_then(Value::as_str) == Some("program");
-        view.update(cx, |v, _| {
+        view.update(cx, |v, cx| {
+            v.update_foreground(record, cx);
             v.cwd = cwd;
             v.link_handlers = self.link_handlers.clone();
             v.right_click_to_program = to_program;
@@ -4562,7 +4563,7 @@ impl AppWindow {
             cx.notify();
         }
         // The settings screen shows versions and progress: redraw mods when they move.
-        let status = crate::update::status().to_string();
+        let status = crate::update::status(false).to_string();
         if status != self.update_status {
             reconcile_core_update_error(&mut self.core_update_error_dismissed, &crate::update::core());
             self.update_status = status;
@@ -5638,6 +5639,7 @@ impl AppWindow {
         let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", env!("CARGO_PKG_VERSION"))))?;
         let dismissal = app_version.map(|v| format!("app:{v}")).unwrap_or_else(|| label.clone());
         if self.update_dismissed.as_ref() == Some(&dismissal) { return None; }
+        let available = crate::update::available_for_notification();
         let pill = div()
             .flex_none()
             .h(settings::z(UPDATE_PILL_HEIGHT))
@@ -5688,7 +5690,13 @@ impl AppWindow {
                     .text_color(c("dim"))
                     .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
                     .child("×")
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        if let Some(version) = &available
+                            && let Err(e) = crate::update::dismiss_notice(version)
+                        {
+                            this.command_error("Dismiss release", &e.to_string(), w, cx);
+                            return;
+                        }
                         this.update_dismissed = Some(dismissal.clone());
                         cx.notify();
                     })),
@@ -8533,6 +8541,7 @@ export default class TestSettings extends Settings {
                 cx.update(|window, cx| view.update(cx, |this, cx| {
                     let term = this.pane_term("pa").unwrap();
                     assert!(!term.focus.is_focused(window), "returning must not send a find query to the program");
+                    assert!(!crate::mods::orbit_keyboard_focus(window, cx), "the find field cannot receive a handoff");
                     assert!(this.pane_focus("pa", cx).unwrap().is_focused(window));
                     assert!(this.focused_path(window, cx).contains("pa"), "Find focus must keep the pane ring");
                 }));
@@ -8541,8 +8550,9 @@ export default class TestSettings extends Settings {
         }
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        cx.update(|window, cx| view.update(cx, |this, _| {
+        cx.update(|window, cx| view.update(cx, |this, cx| {
             assert!(this.pane_term("pa").unwrap().focus.is_focused(window));
+            assert!(crate::mods::orbit_keyboard_focus(window, cx), "the original terminal owns the keys again");
         }));
     }
 

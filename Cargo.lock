@@ -3573,6 +3573,7 @@ dependencies = [
  "ghostty-sys",
  "gpui-base",
  "gpui-pre",
+ "gpui-pre-apple",
  "gpui-pre-linux",
  "gpui-pre-macos",
  "gpui-pre-platform",

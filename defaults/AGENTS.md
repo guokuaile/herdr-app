@@ -28,6 +28,13 @@ from the same parts you have.
 
 `herdr-app` controls this app; `hc` controls herdr-core.
 
+On the personal Mac build, Settings → Privacy → Input diagnostics keeps
+up to 256 local events in memory while enabled. Copying is manual. Disabling
+or quitting clears the trace. A queued commit does not prove PTY delivery.
+The personal Mac renderer lets the background show through a recognized
+single-line Codex draft. It never rewrites terminal output. Ambiguous rows,
+inactive panes, search, scrollback and other programs keep their own colors.
+
 ## What you can and can't do
 
 You can: rearrange and restyle the whole window (layouts), rebind any key,
@@ -996,6 +1003,11 @@ What's about the user, never a look:
   other than `0` or `false` overrides the setting and disables in-app updates.
   On macOS, Finder and Dock launches don’t inherit shell environment variables.
   Set `"updates": "off"` in `settings.json` for GUI installs, including Homebrew casks.
+  In this fork's source-built macOS app, both auto and notify check the stable
+  app version on launch and daily without staging or installing anything.
+  Closing the notice remembers that version in `.dismissed-app-version`.
+  Settings → Updates can still show it. Only the user's Ask Codex or Ask Claude
+  click opens a local review session with public release information.
   Package-managed cores stay with their package manager; Settings shows available releases.
   A core update error can be dismissed with its × or `overlay.close {id:"core-update-error"}`
   until the error changes or the update recovers.
