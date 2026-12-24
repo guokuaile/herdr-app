@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
   <title id="title">Herdr</title>
-  <desc id="desc">A pearl ram with a spiral horn and a terminal prompt on a sunrise tile.</desc>
+  <desc id="desc">A dark-faced ram with a large pink spiral horn and a terminal prompt on a sunrise tile.</desc>
   <defs>
     <linearGradient id="sky" x1=".3" y1="1" x2=".7" y2="0">
       <stop stop-color="#6453e6"/>
@@ -34,28 +34,45 @@
       <stop offset=".44" stop-color="#ffddcb"/>
       <stop offset="1" stop-color="#ffa6d3"/>
     </linearGradient>
-    <linearGradient id="ink" x1=".2" y1="0" x2=".8" y2="1">
-      <stop stop-color="#301950"/>
-      <stop offset="1" stop-color="#6c337a"/>
+    <linearGradient id="ink" x1=".21" y1="0" x2=".57" y2="1">
+      <stop offset="0" stop-color="#543174"/>
+      <stop offset=".58" stop-color="#2e1556"/>
+      <stop offset="1" stop-color="#230f43"/>
     </linearGradient>
-    <path id="tile" d="M512 100H339C182 100 100 180 100 339V685C100 844 182 924 339 924H685C844 924 924 844 924 685V339C924 180 844 100 685 100Z"/>
-    <path id="face" d="M535 299C465 240 374 248 338 285C320 305 350 346 393 349C320 393 246 490 219 558C201 606 221 644 269 653L400 675C433 681 437 699 448 733C479 824 627 824 686 750C709 722 714 691 714 669C792 647 831 568 793 508L754 420C702 341 630 311 535 299Z"/>
-    <path id="curl" d="M469 331C551 187 803 232 805 430C807 605 589 668 553 523C528 420 654 375 677 463"/>
+    <linearGradient id="light" x1=".66" y1=".06" x2=".27" y2=".96">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.3333333333333333" stop-color="#fffdf6" stop-opacity=".98"/>
+      <stop offset="0.6666666666666666" stop-color="#fff8fd" stop-opacity=".69"/>
+      <stop offset="1" stop-color="#ffe3fe" stop-opacity=".14"/>
+    </linearGradient>
+    <path id="tile" d="M128 25H84.75C45.5 25 25 45 25 84.75V171.25C25 211 45.5 231 84.75 231H171.25C211 231 231 211 231 171.25V84.75C231 45 211 25 171.25 25Z"/>
+    <clipPath id="bounds">
+      <use href="#tile"/>
+    </clipPath>
+    <filter id="lift" x="-70%" y="-80%" width="240%" height="280%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+    <path id="fleece" d="M70 92C66 76 81 62 96 63C108 42 135 41 148 53C163 47 183 54 187 72C208 77 217 106 205 123C218 149 199 176 181 177C176 197 151 207 133 199C114 214 86 204 81 185C61 184 50 167 54 151C40 135 45 109 70 92Z"/>
+    <path id="cheek" d="M82 91C94 103 111 102 123 90L121 86C141 48 207 58 207 114C207 149 178 167 150 155Q145 168 135 174C121 183 85 181 64 169C37 154 45 120 82 91Z"/>
+    <path id="spiral" d="M121 86C141 48 207 58 207 114C207 165 141 180 139 132C138 108 167 101 171 123"/>
   </defs>
-  <use href="#tile" fill="url(#sky)"/>
-  <use href="#tile" fill="url(#sun)"/>
-  <use href="#tile" fill="url(#dawn)"/>
-  <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="7"/>
   <g stroke-linejoin="round" stroke-linecap="round">
-    <use href="#face" y="20" fill="#3a135c" opacity=".09"/>
-    <use href="#face" y="10" fill="#45116b" opacity=".13"/>
-    <use href="#face" fill="url(#wool)" stroke="url(#rim)" stroke-width="9"/>
-    <path d="M446 726C437 699 433 681 400 675C479 687 519 680 554 663C524 711 485 728 446 726Z" fill="#8c5bb6" opacity=".56"/>
-    <path d="M477 317C531 198 771 227 798 386C823 521 718 646 605 609C518 575 478 466 521 385Q533 351 477 317Z" fill="url(#ink)"/>
-    <use href="#curl" fill="none" stroke="#7c276e" stroke-opacity=".26" stroke-width="98" transform="translate(1 14)"/>
-    <use href="#curl" fill="none" stroke="#fff7f9" stroke-width="91"/>
-    <use href="#curl" fill="none" stroke="url(#horn)" stroke-width="76"/>
-    <path d="M455 317C513 217 654 202 744 286" fill="none" stroke="#fff" stroke-width="10" opacity=".55"/>
-    <path d="M322 458L376 501 322 544M424 544H467" fill="none" stroke="url(#ink)" stroke-width="36"/>
+    <use href="#tile" fill="url(#sky)"/>
+    <use href="#tile" fill="url(#sun)"/>
+    <use href="#tile" fill="url(#dawn)"/>
+    <g clip-path="url(#bounds)">
+      <use href="#fleece" y="5" fill="#471169" opacity=".3" filter="url(#lift)"/>
+      <use href="#fleece" fill="url(#wool)" stroke="url(#light)" stroke-width="2.4"/>
+      <use href="#cheek" y="3" opacity=".4" fill="#67276e" filter="url(#lift)"/>
+      <use href="#cheek" fill="url(#ink)"/>
+      <path d="M122 91C110 102 94 103 82 91C45 120 37 154 64 169C85 181 121 183 135 174Q145 168 150 155" fill="none" stroke="#fff1fb" stroke-width="2.2"/>
+      <use href="#spiral" fill="none" y="4.4" stroke="#67276e" stroke-width="26" opacity=".24"/>
+      <use href="#spiral" fill="none" stroke="#fffafa" stroke-width="24.5"/>
+      <use href="#spiral" fill="none" stroke="url(#horn)" stroke-width="20.3"/>
+      <path d="M116 81C130 56 171 50 196 74" stroke="#fff" stroke-width="2.3" fill="none" opacity=".83"/>
+      <path d="M74 124L88 135L74 146" stroke="#fff" stroke-width="9.3" fill="none"/>
+      <path d="M102 146H116" stroke="#ffceab" stroke-width="9.3"/>
+    </g>
+    <use href="#tile" fill="none" stroke="url(#rim)" stroke-width="1.7"/>
   </g>
 </svg>
