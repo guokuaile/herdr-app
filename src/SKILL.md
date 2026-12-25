@@ -168,6 +168,10 @@ set). It is the installed guide to settings, layouts, commands and mods.
 Read the generated `.d.ts` files beside it for full API details; do not edit
 those files or the generated guide. The app rewrites them on start.
 
+- Settings > Look > Smart Highlighting saves `smart_highlighting` (`off` by
+  default, or `essential`) in settings.json. It colors paths, common filenames,
+  web URLs and IP addresses in plain output across layouts. Detection is visual
+  only and does not check whether a path exists.
 - Settings > Look > Terminal cursor saves `cursor_shape` (program, bar, block,
   underline), `cursor_width` (1..4 px for bars and underlines) and
   `cursor_blink` (off, on, program) in settings.json for all layouts.

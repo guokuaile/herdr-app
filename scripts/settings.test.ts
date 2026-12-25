@@ -289,6 +289,26 @@ test("Look edits the global terminal cursor without changing layout or theme set
   }
 });
 
+test("Look toggles Smart Highlighting independently of the theme, cursor and layout", async () => {
+  const original = { layouts: { example: { compact: true } }, theme: "ink", cursor_shape: "bar" };
+  resetDisk(JSON.stringify(original));
+  const settings = () => ({ smart_highlighting: "off", ...JSON.parse(disk.raw!) });
+  const Local = loadSettings(...names.map((name, i) => name === "settings" ? settings : args[i]));
+  record = true;
+  try {
+    const view = new Local();
+    await view.load();
+    view.layoutPicker = view.themePicker = () => makeElement();
+    for (const mode of ["Essential", "Off"]) {
+      await settled((cx) => control(view.look({}, cx), "st-smart-highlighting-" + mode)!.click!({}, cx));
+      expect(JSON.parse(disk.raw!)).toEqual({ ...original, smart_highlighting: mode.toLowerCase() });
+    }
+    expect(disk.toasts).toEqual([]);
+  } finally {
+    record = false;
+  }
+});
+
 test("a change writes settings.json, keeping what else it holds", async () => {
   const { view, toasts } = await change('{"font_size": 15}', (q) => { q.wsl = "Ubuntu"; });
   expect(JSON.parse(disk.raw!)).toEqual({ font_size: 15, wsl: "Ubuntu" });

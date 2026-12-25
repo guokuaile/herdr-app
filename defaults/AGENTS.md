@@ -974,6 +974,12 @@ What's about the user, never a look:
   Open / Remove worktree still use Git's checkout list. No mod clones needed.
   The app does not read the TUI's config.toml; set its `[worktrees] directory`
   to the same place if both should create checkouts together.
+- Settings > Look > Smart Highlighting sets `smart_highlighting` across layouts.
+  Choose `off` (default) or `essential` to tint paths, common filenames, web
+  URLs and IP addresses in plain terminal output. The theme supplies the colors.
+  These hints do not check the filesystem or change link handling, copied text
+  or colors set by a program. The active input line, search results and
+  alternate screens outside agent sessions keep their original colors.
 - Settings > Look > Terminal cursor applies across layouts. `cursor_shape`
   accepts `program` (default), `bar`, `block` or `underline`. `cursor_width`
   is an integer in logical pixels for bars and underlines (default 2, clamped

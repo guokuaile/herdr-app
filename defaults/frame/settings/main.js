@@ -669,6 +669,11 @@ export default class Settings extends View {
         this.row(t, "Dark", null, this.themePicker(t, false)),
         this.row(t, "Light", null, this.themePicker(t, true)),
       ], "For the layout you're in: each layout keeps its own light and dark theme."))
+      .child(this.group(t, "Terminal text", [
+        this.row(t, "Smart Highlighting", "Color paths, files, URLs and IP addresses in plain output.", this.segmented(t, "st-smart-highlighting", [
+          ["off", "Off"], ["essential", "Essential"],
+        ], s.smart_highlighting ?? "off", (value, cx) => this.change((q) => (q.smart_highlighting = value), cx))),
+      ]))
       .child(this.group(t, "Terminal cursor", [
         this.row(t, "Shape", null, this.segmented(t, "st-cursor-shape", [
           ["program", "Follow program"], ["bar", "Bar"], ["block", "Block"], ["underline", "Underline"],

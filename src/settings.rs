@@ -400,6 +400,7 @@ pub struct Person {
     pub cursor_shape: CursorStyle,
     pub cursor_width: i32,
     pub cursor_blink: CursorBlink,
+    pub smart_highlighting: SmartHighlighting,
     /// The panels' font (their sizes follow zoom).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ui_font: Option<String>,
@@ -441,6 +442,14 @@ pub enum CursorStyle {
     Bar,
     Block,
     Underline,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SmartHighlighting {
+    #[default]
+    Off,
+    Essential,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -522,6 +531,7 @@ impl Default for Person {
             cursor_shape: CursorStyle::Program,
             cursor_width: 2,
             cursor_blink: CursorBlink::Off,
+            smart_highlighting: SmartHighlighting::Off,
             ui_font: None,
             telemetry: true,
             clipboard_write: true,
@@ -560,6 +570,7 @@ pub struct Settings {
     pub cursor_shape: CursorStyle,
     pub cursor_width: i32,
     pub cursor_blink: CursorBlink,
+    pub smart_highlighting: SmartHighlighting,
     pub ui_font_family: String,
     pub ui_font_size: f32,
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
@@ -622,6 +633,7 @@ impl Default for Settings {
             cursor_shape: CursorStyle::Program,
             cursor_width: 2,
             cursor_blink: CursorBlink::Off,
+            smart_highlighting: SmartHighlighting::Off,
             ui_font_family: "Geist".into(),
             ui_font_size: 13.0,
             zoom: 1.0,
@@ -671,6 +683,7 @@ impl Settings {
             cursor_shape: person.cursor_shape,
             cursor_width: person.cursor_width.clamp(1, 4),
             cursor_blink: person.cursor_blink,
+            smart_highlighting: person.smart_highlighting,
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
             zoom: person.zoom,
@@ -1248,6 +1261,20 @@ mod tests {
         assert_eq!((s.cursor_shape, s.cursor_width, s.cursor_blink), (CursorStyle::Bar, 4, CursorBlink::On));
         assert!(parse_person(r#"{"cursor_shape":"triangle"}"#).is_err());
         assert!(parse_person(r#"{"cursor_blink":"fast"}"#).is_err());
+    }
+
+    #[test]
+    fn smart_highlighting_is_opt_in_and_survives_layout_changes() {
+        let default = parse_person("{}").unwrap();
+        assert_eq!(default.smart_highlighting, SmartHighlighting::Off);
+        let person = parse_person(r#"{"smart_highlighting":"essential"}"#).unwrap();
+        let saved = serde_json::to_string(&person).unwrap();
+        for dark in [false, true] {
+            let s = Settings::compose(&parse_person(&saved).unwrap(), &crate::layout::Look::default(), dark);
+            assert_eq!(s.smart_highlighting, SmartHighlighting::Essential);
+            assert_eq!(serde_json::to_value(s).unwrap()["smart_highlighting"], "essential");
+        }
+        assert!(parse_person(r#"{"smart_highlighting":"unknown"}"#).is_err());
     }
 
     #[test]

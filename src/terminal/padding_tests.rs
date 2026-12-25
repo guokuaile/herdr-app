@@ -15,6 +15,7 @@ const EDGES: [GridEdge; 4] = [Top, Bottom, Left, Right];
 
 fn strips(screen: &Screen, base: Color) -> [Vec<Color>; 4] {
     let frame = vt::Frame {
+        wraps: vec![false; screen.len()],
         rows: screen
             .iter()
             .map(|row| {

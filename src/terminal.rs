@@ -3,6 +3,7 @@
 
 mod ai_paint;
 mod drag_paths;
+mod highlight;
 
 use crate::hc::{Core, Stream};
 use crate::vt::{self, CursorShape, Rgb, Select, Vt};
@@ -195,9 +196,16 @@ impl CursorPulse {
     }
 }
 
+#[derive(PartialEq)]
+struct RowKey {
+    cursor: Option<usize>,
+    highlighted_line: Option<std::ops::Range<usize>>,
+}
+
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
     padding: Option<ProgramPadding>,
+    agent: bool,
     vt: Vt,
     fitted: (u16, u16),
     size_control: bool,
@@ -235,9 +243,9 @@ struct Grid {
     thumb: Option<Bounds<Pixels>>,
     track: Option<Bounds<Pixels>>,
     /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, Option<usize>)>,
-    /// Font size, cell size, cell font, bold weight, loaded fonts, `font_ligatures`, and `terminal_rtl` used to draw.
-    painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
+    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>, RowKey)>,
+    /// Typography, writing direction and hint colors used to draw cached rows.
+    painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool, Option<highlight::Palette>),
 }
 
 pub struct TerminalView {
@@ -480,6 +488,7 @@ impl TerminalView {
             sending: Vec::new(),
             grid: Rc::new(RefCell::new(Grid {
                 padding: None,
+                agent: false,
                 vt: Vt::new(size_hint.0.max(2), size_hint.1.max(1)),
                 fitted: (size_hint.0.max(2), size_hint.1.max(1)),
                 size_control: core.supports_size_control(),
@@ -503,7 +512,7 @@ impl TerminalView {
                 thumb: None,
                 track: None,
                 painted: Vec::new(),
-                painted_with: (0, Size::default(), font(""), 0, 0, false, false),
+                painted_with: (0, Size::default(), font(""), 0, 0, false, false, None),
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -904,8 +913,10 @@ impl TerminalView {
 
     pub fn update_foreground(&mut self, record: Option<&Value>, cx: &mut Context<Self>) {
         let codex = cfg!(target_os = "macos") && ai_paint::local_codex(&self.address, record);
-        if self.codex_foreground != codex {
+        let agent = record.is_some_and(|r| r["agent"].as_str().is_some_and(|s| !s.is_empty()));
+        if self.codex_foreground != codex || self.grid.borrow().agent != agent {
             self.codex_foreground = codex;
+            self.grid.borrow_mut().agent = agent;
             cx.notify();
         }
     }
@@ -2638,7 +2649,7 @@ enum RowOp {
 /// A row's drawing: its backgrounds, merged into runs of one color, then its
 /// text in runs of one style (wide characters, sprites and icons on their own),
 /// then its underlines and strikethroughs.
-fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: &mut Window) -> Vec<RowOp> {
+fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, hints: &[Option<Rgb>], window: &mut Window) -> Vec<RowOp> {
     crate::bench::count(&crate::bench::ROWS);
     // Right-to-left text is drawn in visual order; the cursor follows its cell.
     let settings = crate::settings::get();
@@ -2648,6 +2659,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         None => (row, cursor),
     };
     let map = visual.as_ref().map(|visual| visual.map.as_slice());
+    let ink = |i: usize| hints.get(map.map_or(i, |m| m[i])).copied().flatten().unwrap_or(row[i].fg);
     let ligatures = settings.font_ligatures;
     let mut ops = Vec::new();
     let mut x = 0;
@@ -2673,7 +2685,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
         if c.text.is_empty() && c.underline.is_none() && !c.strike {
             continue;
         }
-        let color = cell_color(c);
+        let color = hsla(ink(start)).opacity(if c.faint { 0.6 } else { 1.0 });
         if crate::sprites::is_sprite(&c.text) {
             ops.push(RowOp::Sprite { x: start, text: c.text.clone(), color });
             continue;
@@ -2707,7 +2719,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, cursor: Option<usize>, window: 
                 let d = &row[x];
                 let same = !d.wide
                     && (!ligatures || d.painted_bg() == c.painted_bg())
-                    && d.fg == c.fg
+                    && ink(x) == ink(start)
                     && d.bold == c.bold
                     && d.italic == c.italic
                     && d.faint == c.faint
@@ -2991,9 +3003,11 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
+    let settings = crate::settings::get();
+    let palette = highlight::Palette::new(&settings, &frame, g.agent, g.vt.colors());
     drop(g);
 
-    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
+    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(settings.terminal_opacity)));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
     // Edges round to device pixels, so cells side by side meet without seams.
     let snap_box = |b: Bounds<Pixels>| {
@@ -3044,11 +3058,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
     // Each row's drawing is built once and painted again while the row is the
     // same (`Vt::frame` keeps a row libghostty didn't change): an agent's spinner
     // line rebuilds one row, not the whole screen.
-    let settings = crate::settings::get();
     let ligatures = settings.font_ligatures;
     let cursor = frame.cursor_cell.filter(|_| ligatures);
     // The whole cell font and the bold weight, so a weight change redraws kept rows too.
-    let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), settings.font_weight_bold, crate::settings::fonts_added(), ligatures, settings.terminal_rtl);
+    let with = (crate::settings::font_size().to_bits(), cell, cell_font(false, false), settings.font_weight_bold, crate::settings::fonts_added(), ligatures, settings.terminal_rtl, palette);
     // When every row changed (output scrolling), nothing is kept: the next
     // frame would find none of them the same.
     let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
@@ -3056,16 +3069,34 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, c
         painted.clear();
     }
     painted.truncate(frame.rows.len());
-    for (y, row) in frame.rows.iter().enumerate() {
-        let column = cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize);
-        if frame.all || painted.get(y).is_none_or(|(r, _, c)| !Rc::ptr_eq(r, row) || *c != column) {
-            let ops = row_ops(row, cell, column, window);
-            if y < painted.len() {
-                painted[y] = (row.clone(), ops, column);
-            } else {
-                painted.push((row.clone(), ops, column));
+    // Repaint a wrapped token as one unit when either half changes. Keep
+    // the original Rc and cell colors for copy, search and program detection.
+    let mut start = 0;
+    while start < frame.rows.len() {
+        let mut end = start + 1;
+        while palette.is_some() && end < frame.rows.len() && frame.wraps[end - 1] {
+            end += 1;
+        }
+        let line = start..end;
+        let tint = palette.filter(|_| !frame.cursor_cell.is_some_and(|(_, y)| line.contains(&(y as usize))));
+        let key = |y| RowKey {
+            cursor: cursor.filter(|(_, cy)| *cy as usize == y).map(|(x, _)| x as usize),
+            highlighted_line: tint.map(|_| line.clone()),
+        };
+        if line.clone().any(|y| painted.get(y).is_none_or(|(r, _, k)| !Rc::ptr_eq(r, &frame.rows[y]) || *k != key(y))) {
+            let colors = tint.map(|p| highlight::colors(&frame.rows[line.clone()], p)).unwrap_or_default();
+            let mut offset = 0;
+            for y in line.clone() {
+                let row = &frame.rows[y];
+                let key = key(y);
+                let hints = colors.get(offset..offset + row.len()).unwrap_or_default();
+                let ops = row_ops(row, cell, key.cursor, hints, window);
+                offset += row.len();
+                let item = (row.clone(), ops, key);
+                if y < painted.len() { painted[y] = item; } else { painted.push(item); }
             }
         }
+        start = end;
     }
 
     let mut selection = Vec::new();
@@ -5298,7 +5329,7 @@ mod tests {
                             let mut row = vec![vt::Cell { text: text.to_string(), wide, fg: vt::Rgb(255, 0, 0), ..Default::default() }];
                             if wide { row.push(vt::Cell::default()); }
                             row.push(vt::Cell { text: "a".into(), fg: vt::Rgb(255, 255, 255), ..Default::default() });
-                            for op in row_ops(&row, cell, None, window) {
+                            for op in row_ops(&row, cell, None, &[], window) {
                                 if let RowOp::Text { x, line } = op {
                                     line.paint(point(px(4.) + cell.width * x as f32, cell.height * y as f32), cell.height, TextAlign::Left, None, window, cx).unwrap();
                                 }
@@ -5327,7 +5358,7 @@ mod tests {
             let image = window.render_to_image().unwrap();
             let row: Vec<_> = ["a", "🕹", "a", "🖥", "a", "🌡", "a"].into_iter()
                 .map(|text| vt::Cell { text: text.into(), ..Default::default() }).collect();
-            let ops = row_ops(&row, cell_size(window), None, window);
+            let ops = row_ops(&row, cell_size(window), None, &[], window);
             let text: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.font_size)),
                 _ => None,
@@ -5339,7 +5370,7 @@ mod tests {
             }
             for text in ["🕹\u{fe0f}", "🖥\u{fe0f}", "🌡\u{fe0f}"] {
                 let row = [vt::Cell { text: text.into(), wide: true, ..Default::default() }];
-                for op in row_ops(&row, cell_size(window), None, window) {
+                for op in row_ops(&row, cell_size(window), None, &[], window) {
                     if let RowOp::Text { line, .. } = op { assert_eq!(line.font_size, px(24.)); }
                 }
             }
@@ -5383,7 +5414,7 @@ mod tests {
         window.update(cx, |_, window, _| {
             for (text, wide) in [("\u{3000}", true), ("\u{a0}", false), ("\u{2003}", false)] {
                 let row = [vt::Cell { text: text.into(), wide, ..Default::default() }, vt::Cell::default()];
-                let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&row, size(px(8.), px(16.)), None, &[], window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -5393,7 +5424,7 @@ mod tests {
             for text in ["", " ", "   "] {
                 for (underline, strike) in [(false, false), (true, false), (false, true)] {
                     let row = [vt::Cell { text: text.into(), underline: underline.then_some(vt::Underline::Single), strike, ..Default::default() }];
-                    let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+                    let ops = row_ops(&row, size(px(8.), px(16.)), None, &[], window);
                     assert_eq!(ops.iter().filter(|op| matches!(op, RowOp::Text { .. })).count(), usize::from(underline || strike));
                 }
             }
@@ -5409,7 +5440,7 @@ mod tests {
             let (fg, red, blue) = (Rgb(200, 200, 200), Rgb(255, 0, 0), Rgb(0, 0, 255));
             let cell = |text: &str, underline, underline_color| vt::Cell { text: text.into(), fg, underline, underline_color, ..Default::default() };
             let decorations = |row: &[vt::Cell], window: &mut Window| -> Vec<_> {
-                row_ops(row, size(px(8.), px(16.)), None, window).iter().filter_map(|op| match op {
+                row_ops(row, size(px(8.), px(16.)), None, &[], window).iter().filter_map(|op| match op {
                     RowOp::Decoration { from, to, underline, strike } => Some((*from, *to, *underline, *strike)),
                     _ => None,
                 }).collect()
@@ -5448,7 +5479,7 @@ mod tests {
         row[2].bg = Some(vt::Rgb(10, 20, 30));
         let window = cx.add_window(|_, _| Empty);
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&row, size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&row, size(px(8.), px(16.)), None, &[], window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                 _ => None,
@@ -5474,7 +5505,7 @@ mod tests {
                 (Some(1), vec![(0, "a"), (1, "="), (2, ">b")]),
                 (Some(2), vec![(0, "a="), (2, ">"), (3, "b")]),
             ] {
-                let ops = row_ops(&row, size(px(8.), px(16.)), cursor, window);
+                let ops = row_ops(&row, size(px(8.), px(16.)), cursor, &[], window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -5610,7 +5641,7 @@ mod tests {
         let window = cx.add_window(|_, _| Empty);
 
         window.update(cx, |_, window, _| {
-            let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+            let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, &[], window);
             let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                 RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                 _ => None,
@@ -5634,7 +5665,7 @@ mod tests {
                 settings.font_size = font_size;
                 settings.zoom = zoom;
                 crate::settings::set(settings);
-                let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, window);
+                let ops = row_ops(&vt.frame().rows[0], size(px(8.), px(16.)), None, &[], window);
                 let runs: Vec<_> = ops.iter().filter_map(|op| match op {
                     RowOp::Text { x, line } => Some((*x, line.text.as_ref())),
                     _ => None,
@@ -5664,7 +5695,7 @@ mod tests {
                         let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                             text: c.to_string(), underline: underline.then_some(crate::vt::Underline::Single), strike, ..Default::default()
                         }).collect();
-                        let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                        let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, &[], window);
                         let rendered: String = ops.iter().filter_map(|op| match op {
                             super::RowOp::Text { line, .. } => Some(line.text.as_ref()),
                             _ => None,
@@ -5694,7 +5725,7 @@ mod tests {
                     let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
                         text: c.to_string(), bold, italic, ..Default::default()
                     }).collect();
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, &[], window);
                     assert_eq!(ops.len(), 1, "{text:?}");
                     let super::RowOp::Text { x, line } = &ops[0] else { panic!("configured font was bypassed") };
                     assert_eq!(*x, 0);
@@ -5712,7 +5743,7 @@ mod tests {
                 let text = char::from_u32(code).unwrap().to_string();
                 for decorated in [false, true] {
                     let row = [crate::vt::Cell { text: text.clone(), underline: decorated.then_some(crate::vt::Underline::Single), strike: decorated, ..Default::default() }];
-                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, window);
+                    let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), None, &[], window);
                     assert_eq!(ops.iter().filter(|op| !matches!(op, super::RowOp::Decoration { .. })).count(), 1, "U+{code:X}");
                     match &ops[0] {
                         super::RowOp::Text { x, line } => { assert_eq!(*x, 0); assert_eq!(line.text.as_ref(), text); }

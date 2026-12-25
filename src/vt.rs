@@ -106,6 +106,8 @@ pub struct Cell {
     /// Empty for blank cells and for the tail half of a wide character.
     pub text: String,
     pub fg: Rgb,
+    /// Even an explicitly chosen color equal to the default belongs to the program.
+    pub explicit_fg: bool,
     pub bg: Option<Rgb>,
     pub selection_bg: Option<Rgb>,
     pub inverse: bool,
@@ -117,6 +119,8 @@ pub struct Cell {
     pub underline_color: Option<Rgb>,
     pub strike: bool,
     pub wide: bool,
+    /// Padding before a wide character wrapped to the following row.
+    pub wrap_spacer: bool,
 }
 
 impl Cell {
@@ -155,6 +159,8 @@ pub struct Cursor {
 pub struct Frame {
     /// A row that didn't change since the last frame is the same `Rc`.
     pub rows: Vec<Rc<Vec<Cell>>>,
+    /// True when a physical row continues on the next row in this snapshot.
+    pub wraps: Vec<bool>,
     /// Every row changed (output scrolled, a resize, new colors): none is kept.
     pub all: bool,
     pub cursor: Option<Cursor>,
@@ -569,7 +575,7 @@ pub struct Vt {
     rendered_alt: bool,
     /// The rows read last frame by libghostty's row id, with their selection:
     /// one that isn't dirty is the same row and isn't read again.
-    seen: HashMap<[u64; 2], (Rc<Vec<Cell>>, Option<(u16, u16)>)>,
+    seen: HashMap<[u64; 2], (Rc<Vec<Cell>>, Option<(u16, u16)>, bool)>,
     /// The width and colors they were read with: a change reads every row.
     seen_with: (u16, u64),
     placements_cache: RefCell<Option<Vec<Placement>>>,
@@ -824,6 +830,10 @@ impl Vt {
             vt.apply_theme();
             vt
         }
+    }
+
+    pub fn colors(&self) -> &Theme {
+        &self.theme
     }
 
     /// Switches colors live (settings.json changed).
@@ -1874,6 +1884,7 @@ impl Vt {
             let all = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || with != self.seen_with;
             let mut seen = HashMap::with_capacity(self.rows as usize);
             let mut rows = Vec::with_capacity(self.rows as usize);
+            let mut wraps = Vec::with_capacity(self.rows as usize);
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows_it as *mut _ as *mut c_void);
             while ghostty_render_state_row_iterator_next(self.rows_it) {
                 let mut sel = GhosttyRenderStateRowSelection { size: std::mem::size_of::<GhosttyRenderStateRowSelection>(), ..Default::default() };
@@ -1887,10 +1898,15 @@ impl Vt {
                 if !all {
                     ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut _ as *mut c_void);
                 }
-                let same = (known && !row_dirty).then(|| self.seen.get(&id.bits)).flatten().filter(|(_, s)| *s == selection);
-                let row = match same {
-                    Some((row, _)) => row.clone(),
+                let same = (known && !row_dirty).then(|| self.seen.get(&id.bits)).flatten().filter(|(_, s, _)| *s == selection);
+                let (row, wrapped) = match same {
+                    Some((row, _, wrapped)) => (row.clone(), *wrapped),
                     None => {
+                        let mut raw = GhosttyRow::default();
+                        let mut wrapped = false;
+                        if ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &mut raw as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
+                            ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &mut wrapped as *mut _ as *mut c_void);
+                        }
                         ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut self.cells as *mut _ as *mut c_void);
                         let mut row = Vec::with_capacity(self.cols as usize);
                         let mut x: u16 = 0;
@@ -1898,13 +1914,14 @@ impl Vt {
                             row.push(self.read_cell(fg_default, &colors.palette, selected && x >= sel.start_x && x <= sel.end_x));
                             x += 1;
                         }
-                        Rc::new(row)
+                        (Rc::new(row), wrapped)
                     }
                 };
                 if known {
-                    seen.insert(id.bits, (row.clone(), selection));
+                    seen.insert(id.bits, (row.clone(), selection, wrapped));
                 }
                 rows.push(row);
+                wraps.push(wrapped);
             }
             (self.seen, self.seen_with) = (seen, with);
 
@@ -1927,7 +1944,7 @@ impl Vt {
             self.rendered_alt = self.shared.captured_alt;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
-            Frame { rows, all, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
+            Frame { rows, wraps, all, cursor, cursor_cell, bg: bg_default, alt_screen: self.shared.captured_alt, search_spans: self.search_spans.clone() }
         }
     }
 
@@ -2003,6 +2020,7 @@ impl Vt {
             Cell {
                 text,
                 fg,
+                explicit_fg: style.fg_color.tag != GHOSTTY_STYLE_COLOR_NONE,
                 bg,
                 selection_bg,
                 inverse: style.inverse,
@@ -2013,6 +2031,7 @@ impl Vt {
                 underline_color,
                 strike: style.strikethrough,
                 wide: wide == GHOSTTY_CELL_WIDE_WIDE,
+                wrap_spacer: wide == GHOSTTY_CELL_WIDE_SPACER_HEAD,
             }
         }
     }
